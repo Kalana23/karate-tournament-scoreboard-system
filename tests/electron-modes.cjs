@@ -191,7 +191,9 @@ app.whenReady().then(async () => {
     assert.equal(await arena.webContents.executeJavaScript(`!document.getElementById('hantei-overlay').classList.contains('open') && document.getElementById('display-ao-score').classList.contains('winner-blink')`), true);
     await run(`TournamentControl.resetFighter(); STATE.timerMs=40; startTimer()`); await delay(220);
     assert.equal(await run('STATE.hanteiMode && !STATE.isRunning'), true);
-    await run(`TournamentControl.resetFighter(); startTimer(); document.getElementById('btn-aka-ippon').click();document.getElementById('btn-aka-ippon').click();document.getElementById('btn-aka-wazaari').click()`);
+    await run(`TournamentControl.resetFighter(); startTimer(); document.getElementById('btn-aka-ippon').click()`);
+    assert.equal(await run(`STATE.akaScore === 0 && isScoringLocked() && !document.getElementById('clock-lock-badge').classList.contains('hidden')`), true, 'Strict clock-stop interlock must block scoring while timer runs');
+    await run(`stopTimer(); document.getElementById('btn-aka-ippon').click();document.getElementById('btn-aka-ippon').click();document.getElementById('btn-aka-wazaari').click()`);
     await delay(120);
     assert.equal(await run(`STATE.akaScore === 8 && STATE.winner === 'aka' && !STATE.isRunning && document.getElementById('aka-score-btns').classList.contains('scoring-locked')`), true);
     assert.equal(await arena.webContents.executeJavaScript(`document.getElementById('display-aka-score').classList.contains('winner-blink')`), true);

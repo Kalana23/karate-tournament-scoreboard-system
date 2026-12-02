@@ -51,6 +51,7 @@ const STATE = {
   roundLabel:        'R1 ELIM',
   pointGapLimit:     8,
   customTimeS:       120,
+  strictScoreLock:   true,
   streamLive:        true,
   audioMuted:        false,
   atoshiBarakuFired: false,
@@ -59,6 +60,66 @@ const STATE = {
 };
 // One authoritative state for every mode and both renderers.
 window.state = STATE;
+const settings = {
+  get strictScoreLock() { return Boolean(STATE.strictScoreLock); },
+  set strictScoreLock(v) { STATE.strictScoreLock = Boolean(v); },
+};
+window.settings = settings;
+
+/* ============================================================
+   STRICT CLOCK-STOP SCORING INTERLOCK
+   ============================================================ */
+const CLOCK_LOCKED_CONTROL_IDS = [
+  'btn-aka-yuko', 'btn-aka-wazaari', 'btn-aka-ippon', 'btn-aka-undo', 'btn-aka-senshu',
+  'btn-aka-ch1', 'btn-aka-ch2', 'btn-aka-ch3', 'btn-aka-hc', 'btn-aka-h',
+  'btn-aka-clear-penalties', 'btn-aka-kiken', 'btn-aka-shikkaku',
+  'btn-ao-yuko', 'btn-ao-wazaari', 'btn-ao-ippon', 'btn-ao-undo', 'btn-ao-senshu',
+  'btn-ao-ch1', 'btn-ao-ch2', 'btn-ao-ch3', 'btn-ao-hc', 'btn-ao-h',
+  'btn-ao-clear-penalties', 'btn-ao-kiken', 'btn-ao-shikkaku',
+  'btn-time-minus-10', 'btn-time-minus-1', 'btn-time-plus-1', 'btn-time-plus-10',
+  'btn-timer-reset-icon', 'btn-reset-match',
+];
+
+function isScoringLocked() {
+  return Boolean(
+    STATE.isRunning &&
+    settings.strictScoreLock &&
+    (STATE.mode === 'kumite' || STATE.mode === 'team_kumite')
+  );
+}
+
+let stopPulseTimer = null;
+function notifyClockLock() {
+  const stopBtn = document.getElementById('btn-timer-stop');
+  if (stopBtn) {
+    stopBtn.classList.remove('stop-pulse-warn');
+    void stopBtn.offsetWidth;
+    stopBtn.classList.add('stop-pulse-warn');
+    if (stopPulseTimer) clearTimeout(stopPulseTimer);
+    stopPulseTimer = setTimeout(() => {
+      stopBtn.classList.remove('stop-pulse-warn');
+    }, 750);
+  }
+  addAudit(nowHHMMSS(), 'Blocked: Stop timer before modifying scores', 'LOCK');
+}
+
+function updateClockLockUI() {
+  const locked = isScoringLocked();
+  for (const id of CLOCK_LOCKED_CONTROL_IDS) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.disabled = locked;
+    el.classList.toggle('score-locked', locked);
+  }
+  const badge = document.getElementById('clock-lock-badge');
+  if (badge) badge.classList.toggle('hidden', !locked);
+  const recordBtn = document.getElementById('record-team-bout');
+  if (recordBtn && STATE.mode === 'team_kumite') {
+    const status = Tournament.teamStatus(STATE);
+    recordBtn.disabled = status.complete || locked;
+    recordBtn.classList.toggle('score-locked', locked);
+  }
+}
 
 // Independent action history stacks for undo
 const akaHistory = [];
@@ -134,6 +195,7 @@ function startTimer() {
   lastTimestamp = null;
   rafId = requestAnimationFrame(timerTick);
   updateStatusRibbon();
+  updateClockLockUI();
   broadcastState();
 }
 
@@ -145,15 +207,18 @@ function stopTimer(manual = true) {
   STATE.isRunning = false;
   lastTimestamp = null;
   if (manual) updateStatusRibbon();
+  updateClockLockUI();
   broadcastState();
 }
 
 function resetTimerOnly() {
+  if (isScoringLocked()) { notifyClockLock(); return; }
   stopTimer(false);
   STATE.timerMs = STATE.matchDurationMs;
   STATE.atoshiBarakuFired = false;
   updateTimerDisplay();
   updateStatusRibbon();
+  updateClockLockUI();
   broadcastState();
   addAudit(nowHHMMSS(), 'Clock reset to preset duration', 'RST');
 }
@@ -186,6 +251,7 @@ function onMatchTimeExpired() {
 }
 
 function adjustTime(deltaS) {
+  if (isScoringLocked()) { notifyClockLock(); return; }
   if (STATE.isRunning) return;
   STATE.timerMs = Math.max(0, Math.min(STATE.timerMs + deltaS * 1000, 3600000));
   updateTimerDisplay();
@@ -307,6 +373,7 @@ function awardHantei(corner) {
    ============================================================ */
 function addPoints(corner, points) {
   if (Tournament.isKata(STATE.mode)) return;
+  if (isScoringLocked()) { notifyClockLock(); return; }
   if (STATE.winner || STATE.hanteiMode || STATE.medicalActive) return;
   if (!['aka', 'ao'].includes(corner) || !Number.isFinite(points) || points <= 0) return;
 
@@ -330,7 +397,9 @@ function pointsLabel(p) {
 }
 
 function undoAka() {
-  if (Tournament.isKata(STATE.mode) || !akaHistory.length) return;
+  if (Tournament.isKata(STATE.mode)) return;
+  if (isScoringLocked()) { notifyClockLock(); return; }
+  if (!akaHistory.length) return;
   if (STATE.winner) {
     STATE.winner = null;
     STATE.winReason = null;
@@ -347,7 +416,9 @@ function undoAka() {
 }
 
 function undoAo() {
-  if (Tournament.isKata(STATE.mode) || !aoHistory.length) return;
+  if (Tournament.isKata(STATE.mode)) return;
+  if (isScoringLocked()) { notifyClockLock(); return; }
+  if (!aoHistory.length) return;
   if (STATE.winner) {
     STATE.winner = null;
     STATE.winReason = null;
@@ -364,10 +435,18 @@ function undoAo() {
 }
 
 function undoLast() {
+  if (isScoringLocked()) { notifyClockLock(); return; }
   if (akaHistory.length === 0 && aoHistory.length === 0) return;
   if (akaHistory.length > 0 && aoHistory.length === 0) { undoAka(); return; }
   if (aoHistory.length > 0 && akaHistory.length === 0) { undoAo(); return; }
   akaHistory.at(-1).order > aoHistory.at(-1).order ? undoAka() : undoAo();
+}
+
+function undoScore(corner) {
+  if (isScoringLocked()) { notifyClockLock(); return; }
+  if (corner === 'aka') undoAka();
+  else if (corner === 'ao') undoAo();
+  else undoLast();
 }
 
 /* ============================================================
@@ -410,6 +489,7 @@ function lockScoringButtons(lock) {
    ============================================================ */
 function togglePenalty(corner, type) {
   if (Tournament.isKata(STATE.mode) || STATE.winner) return;
+  if (isScoringLocked()) { notifyClockLock(); return; }
   const penObj = corner === 'aka' ? STATE.akaPenalties : STATE.aoPenalties;
   penObj[type] = !penObj[type];
 
@@ -425,6 +505,7 @@ function togglePenalty(corner, type) {
 
 function clearPenalties(corner) {
   if (Tournament.isKata(STATE.mode)) return;
+  if (isScoringLocked()) { notifyClockLock(); return; }
   const penObj = corner === 'aka' ? STATE.akaPenalties : STATE.aoPenalties;
   Object.keys(penObj).forEach(k => penObj[k] = false);
   renderPenalties();
@@ -434,6 +515,7 @@ function clearPenalties(corner) {
 
 function handleKiken(corner) {
   if (Tournament.isKata(STATE.mode) || STATE.winner) return;
+  if (isScoringLocked()) { notifyClockLock(); return; }
   const winCorner = corner === 'aka' ? 'ao' : 'aka';
   if (!confirm(`CONFIRM KIKEN (Withdrawal) for ${corner.toUpperCase()}?\n${winCorner.toUpperCase()} will be declared the winner.`)) return;
   declareWinner(winCorner, `${corner.toUpperCase()} KIKEN (WITHDRAWAL) — ${winCorner.toUpperCase()} WINS`);
@@ -442,6 +524,7 @@ function handleKiken(corner) {
 
 function handleShikkaku(corner) {
   if (Tournament.isKata(STATE.mode) || STATE.winner) return;
+  if (isScoringLocked()) { notifyClockLock(); return; }
   const winCorner = corner === 'aka' ? 'ao' : 'aka';
   if (!confirm(`CONFIRM SHIKKAKU (Disqualification from Tournament) for ${corner.toUpperCase()}?\n${winCorner.toUpperCase()} will be declared the winner.`)) return;
   if (corner === 'aka') STATE.akaPenalties.h = true;
@@ -453,6 +536,7 @@ function handleShikkaku(corner) {
 
 function toggleSenshu(corner) {
   if (Tournament.isKata(STATE.mode) || STATE.winner) return;
+  if (isScoringLocked()) { notifyClockLock(); return; }
   if (corner === 'aka') {
     STATE.akaSenshu = !STATE.akaSenshu;
     if (STATE.akaSenshu) STATE.aoSenshu = false;
@@ -485,6 +569,7 @@ function adjustTeamWins(corner, delta) {
    SECTION 10: RESET MATCH
    ============================================================ */
 function resetMatch() {
+  if (isScoringLocked()) { notifyClockLock(); return; }
   if (!confirm('RESET MATCH?\nScores, match clock, and penalties will be reset to zero.')) return;
 
   stopTimer(false);
@@ -1273,6 +1358,12 @@ function toggleTheme() {
 
 function restorePreferences() {
   try {
+    const strictRaw = localStorage.getItem('karateStrictScoreLock');
+    if (strictRaw === 'true' || strictRaw === 'false') {
+      STATE.strictScoreLock = strictRaw === 'true';
+    }
+  } catch (_) {}
+  try {
     const saved = JSON.parse(localStorage.getItem('karateMatchState'));
     if (!saved) return;
     if (typeof saved.tournamentName === 'string') STATE.tournamentName = saved.tournamentName;
@@ -1560,9 +1651,11 @@ function openSettingsModal() {
   const tField = document.getElementById('modal-tournament-name');
   const gField = document.getElementById('modal-point-gap');
   const cField = document.getElementById('modal-custom-time');
+  const sField = document.getElementById('modal-strict-score-lock');
   if (tField) tField.value = STATE.tournamentName;
   if (gField) gField.value = STATE.pointGapLimit;
   if (cField) cField.value = STATE.customTimeS;
+  if (sField) sField.checked = Boolean(STATE.strictScoreLock);
   pendingLogos.clear();
   clearStagedDiskLogos();
   draftLogos = { ...STATE.logos };
@@ -1639,9 +1732,12 @@ async function commitNativeSettings(previous) {
         tournamentName: STATE.tournamentName,
         pointGapLimit: STATE.pointGapLimit,
         customTimeS: STATE.customTimeS,
+        strictScoreLock: Boolean(STATE.strictScoreLock),
       },
     });
+    try { localStorage.setItem('karateStrictScoreLock', String(Boolean(STATE.strictScoreLock))); } catch (_) {}
 
+    updateClockLockUI();
     broadcastState(true);
     const tnInput = document.getElementById('edit-tournament-name');
     if (tnInput) tnInput.value = STATE.tournamentName;
@@ -1663,10 +1759,12 @@ function saveSettings() {
     tournamentName: STATE.tournamentName,
     pointGapLimit: STATE.pointGapLimit,
     customTimeS: STATE.customTimeS,
+    strictScoreLock: STATE.strictScoreLock,
   };
   const tField = document.getElementById('modal-tournament-name');
   const gField = document.getElementById('modal-point-gap');
   const cField = document.getElementById('modal-custom-time');
+  const sField = document.getElementById('modal-strict-score-lock');
 
   if (tField) {
     STATE.tournamentName = tField.value.trim() || STATE.tournamentName;
@@ -1678,6 +1776,9 @@ function saveSettings() {
   if (cField) {
     const v = parseInt(cField.value);
     if (v >= 30 && v <= 600) STATE.customTimeS = v;
+  }
+  if (sField) {
+    STATE.strictScoreLock = Boolean(sField.checked);
   }
 
   // Native Electron disk storage path
@@ -1694,6 +1795,8 @@ function saveSettings() {
     logoMessage('Settings could not be saved. Storage may be full or unavailable. Remove a logo or choose smaller images, then try again.');
     return;
   }
+  try { localStorage.setItem('karateStrictScoreLock', String(Boolean(STATE.strictScoreLock))); } catch (_) {}
+  updateClockLockUI();
   if (draftKeymap) {
     activeKeymap = { ...draftKeymap };
     persistKeymapLocal();
@@ -1730,6 +1833,11 @@ async function loadNativeAssetsOnStartup() {
       }
       if (Number.isInteger(cfg.preferences.pointGapLimit)) STATE.pointGapLimit = cfg.preferences.pointGapLimit;
       if (Number.isInteger(cfg.preferences.customTimeS)) STATE.customTimeS = cfg.preferences.customTimeS;
+      if (typeof cfg.preferences.strictScoreLock === 'boolean') {
+        STATE.strictScoreLock = cfg.preferences.strictScoreLock;
+        try { localStorage.setItem('karateStrictScoreLock', String(STATE.strictScoreLock)); } catch (_) {}
+        updateClockLockUI();
+      }
     }
 
     // 3. Hydrate keymap from config.json
@@ -2062,6 +2170,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   updateStatusRibbon();
   updateDurationLabel();
   updateShortcutHints();
+  updateClockLockUI();
   broadcastState();
   addAudit(nowHHMMSS(), 'System Initialized (WKF Kumite v3)', 'READY');
 
@@ -2367,12 +2476,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     STATE.bunkaiRunning = false;
     STATE.mode = mode;
     showHanteiBanner(!Tournament.isKata(mode) && STATE.hanteiMode);
-    updateScoreDisplay(); updateStatusRibbon(); message();
+    updateScoreDisplay(); updateStatusRibbon(); updateClockLockUI(); message();
     // Mode selection explicitly switches both windows, even with stream paused.
     publish(true);
   }
   function recordBout() {
     if (STATE.mode !== 'team_kumite') return;
+    if (isScoringLocked()) { notifyClockLock(); return; }
     const status = Tournament.teamStatus(STATE);
     if (status.complete) return message('Series complete. Reset the team match to start another series.');
     if (STATE.isRunning || STATE.medicalActive) return message('Stop the match clock and medical timer before recording.');
@@ -2435,7 +2545,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     const s = Tournament.teamStatus(STATE);
     $('team-status').textContent = `AKA ${s.akaWins} wins / ${s.akaPoints} pts — AO ${s.aoWins} wins / ${s.aoPoints} pts`;
     $('team-active-bout').textContent = s.complete ? 'SERIES COMPLETE' : `Next: ${s.next > STATE.teamFormat ? 'Extra Bout ' + (s.next - STATE.teamFormat) : 'Bout ' + s.next}`;
-    $('record-team-bout').disabled = s.complete;
+    const locked = isScoringLocked();
+    $('record-team-bout').disabled = s.complete || locked;
+    $('record-team-bout').classList.toggle('score-locked', locked);
     $('team-format').value = STATE.teamFormat;
     $('team-format').disabled = STATE.teamBouts.length > 0;
     $('bunkai-control-clock').textContent = clock(STATE.bunkaiMs);
@@ -2492,6 +2604,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     }, 50);
     render();
   }
-  window.TournamentControl = { setMode, recordBout, bunkaiAction, resetFighter };
+  window.TournamentControl = { setMode, recordBout, recordTeamBout: recordBout, bunkaiAction, resetFighter };
   document.addEventListener('DOMContentLoaded', init);
 })();

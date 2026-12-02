@@ -15,6 +15,7 @@
     background: transparent;
     color: #ffffff;
     font-family: 'Segoe UI', system-ui, -apple-system, Roboto, Arial, sans-serif;
+    -webkit-user-select: none;
     user-select: none;
     -webkit-font-smoothing: antialiased;
   }
@@ -25,6 +26,7 @@
   body[data-bg="blue"]        { background: #0047bb !important; }
 
   .hidden, [hidden] { display: none !important; }
+  .bug-card-shell { width: 100%; }
 
   /* Viewport container supporting Lower-Third (bottom) and Top-Left compact bug */
   #obs-stage {
@@ -606,7 +608,7 @@
       </div>
 
       <!-- Broadcast Score Bug Card -->
-      <div style="width:100%">
+      <div class="bug-card-shell">
         <div id="obs-meta-bar">
           <div class="meta-left">
             <img id="obs-logo" alt="Tournament Logo" class="hidden">

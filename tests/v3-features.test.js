@@ -400,3 +400,136 @@ test('Feature 3: control.js with window.electronAPI writes logos via saveAsset w
   const rawStored = storage.get('karateMatchState') || '';
   assert.doesNotMatch(rawStored, /data:image\//, 'No Base64 logo data URLs should be stored in localStorage');
 });
+
+test('Strict Clock-Stop Scoring Interlock blocks mutations while timer runs, unlocks when stopped, and never blocks Stop/Medical/Horn', () => {
+  const lockedIds = [
+    'btn-aka-yuko', 'btn-aka-wazaari', 'btn-aka-ippon', 'btn-aka-undo', 'btn-aka-senshu',
+    'btn-aka-ch1', 'btn-aka-ch2', 'btn-aka-ch3', 'btn-aka-hc', 'btn-aka-h', 'btn-aka-clear-penalties',
+    'btn-ao-yuko', 'btn-ao-wazaari', 'btn-ao-ippon', 'btn-ao-undo', 'btn-ao-senshu',
+    'btn-ao-ch1', 'btn-ao-ch2', 'btn-ao-ch3', 'btn-ao-hc', 'btn-ao-h', 'btn-ao-clear-penalties',
+    'btn-time-minus-10', 'btn-time-minus-1', 'btn-time-plus-1', 'btn-time-plus-10',
+    'btn-timer-reset-icon', 'btn-reset-match',
+  ];
+  const extraIds = [
+    'btn-timer-stop', 'clock-lock-badge', 'audit-log', 'aka-score-display', 'ao-score-display',
+    'aka-lead-text', 'ao-lead-text', 'settings-modal', 'modal-tournament-name', 'modal-point-gap',
+    'modal-custom-time', 'modal-strict-score-lock', 'btn-modal-save', 'logo-settings-status',
+    'edit-tournament-name', 'medical-overlay-ctrl', 'medical-countdown-ctrl',
+  ];
+  const nodes = new Map([...lockedIds, ...extraIds].map(id => [id, makeNode()]));
+  nodes.get('clock-lock-badge').classList.add('hidden');
+  const storage = new Map();
+  const docListeners = {};
+
+  const context = vm.createContext({
+    Tournament: require('../js/tournament.js'),
+    console, setTimeout() {}, clearTimeout() {}, setInterval() {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame() {},
+    confirm: () => true,
+    document: {
+      body: makeNode('BODY'),
+      getElementById: id => nodes.get(id) || null,
+      createElement: tag => makeNode(tag.toUpperCase()),
+      querySelectorAll: () => [],
+      addEventListener(name, fn) {
+        docListeners[name] = docListeners[name] || [];
+        docListeners[name].push(fn);
+      },
+    },
+    window: {
+      AudioContext: class {
+        constructor() { this.currentTime = 0; this.destination = {}; }
+        resume() {}
+        createOscillator() { return { type: '', frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} }; }
+        createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+      },
+      addEventListener() {},
+    },
+    localStorage: {
+      getItem: k => storage.get(k) ?? null,
+      setItem: (k, v) => storage.set(k, v),
+    },
+  });
+
+  vm.runInContext(fs.readFileSync(path.join(root, 'js', 'control.js'), 'utf8'), context);
+  vm.runInContext('attachKeyboard();', context);
+
+  // Default strictScoreLock is true; unlocked while stopped
+  assert.equal(vm.runInContext('window.settings.strictScoreLock', context), true);
+  assert.equal(vm.runInContext('isScoringLocked()', context), false);
+
+  // Seed 1 point while stopped so undo can be tested under lock
+  vm.runInContext('addPoints("aka", 1);', context);
+  assert.equal(vm.runInContext('STATE.akaScore', context), 1);
+
+  // Start timer -> interlock engages
+  vm.runInContext('startTimer();', context);
+  assert.equal(vm.runInContext('isScoringLocked()', context), true);
+  assert.equal(nodes.get('clock-lock-badge').classList.contains('hidden'), false);
+  for (const id of lockedIds) {
+    assert.equal(nodes.get(id).disabled, true, `${id} should be disabled while running`);
+    assert.equal(nodes.get(id).classList.contains('score-locked'), true, `${id} should have .score-locked`);
+  }
+
+  // Attempt blocked actions & keyboard shortcuts while timer runs
+  const fireKey = code => {
+    (docListeners.keydown || []).forEach(fn => fn({
+      code, target: makeNode('BODY'), repeat: false, ctrlKey: false, metaKey: false, altKey: false,
+      preventDefault() {}, stopPropagation() {},
+    }));
+  };
+  fireKey('KeyQ'); // akaYuko
+  fireKey('KeyZ'); // akaUndo
+  fireKey('KeyR'); // resetMatch
+  vm.runInContext('toggleSenshu("aka"); togglePenalty("aka", "ch1"); clearPenalties("aka"); adjustTime(10); undoScore("aka");', context);
+
+  assert.equal(vm.runInContext('STATE.akaScore', context), 1, 'Score must remain unchanged while timer runs');
+  assert.equal(vm.runInContext('STATE.akaSenshu', context), false);
+  assert.equal(vm.runInContext('STATE.akaPenalties.ch1', context), false);
+  assert.equal(nodes.get('btn-timer-stop').classList.contains('stop-pulse-warn'), true, 'STOP button must pulse on blocked attempt');
+  assert.ok(vm.runInContext('auditEntries[0].msg', context).includes('Blocked: Stop timer before modifying scores'));
+
+  // Medical timer ('M') must NEVER be locked and must auto-stop main clock first
+  fireKey('KeyM');
+  assert.equal(vm.runInContext('STATE.isRunning', context), false, 'Medical timer must auto-stop main clock');
+  assert.equal(vm.runInContext('STATE.medicalActive', context), true, 'Medical timer must start even while clock was running');
+  vm.runInContext('stopMedicalTimer();', context);
+
+  // Stopping timer unlocks all controls & hides badge
+  vm.runInContext('startTimer();', context);
+  fireKey('Space'); // stopTimer must NEVER be locked
+  assert.equal(vm.runInContext('STATE.isRunning', context), false);
+  assert.equal(vm.runInContext('isScoringLocked()', context), false);
+  assert.equal(nodes.get('clock-lock-badge').classList.contains('hidden'), true);
+  assert.equal(nodes.get('btn-aka-yuko').disabled, false);
+
+  // Disabling strictScoreLock via Settings allows scoring while running
+  vm.runInContext('openSettingsModal();', context);
+  nodes.get('modal-strict-score-lock').checked = false;
+  vm.runInContext('saveSettings(); startTimer(); addPoints("ao", 2);', context);
+  assert.equal(vm.runInContext('STATE.strictScoreLock', context), false);
+  assert.equal(vm.runInContext('isScoringLocked()', context), false);
+  assert.equal(vm.runInContext('STATE.aoScore', context), 2);
+  assert.equal(storage.get('karateStrictScoreLock'), 'false');
+});
+
+test('CSS & HTML linter cleanup: Safari vendor prefixes, zero inline styles, and input aria-labels', () => {
+  const controlCss = fs.readFileSync(path.join(root, 'css', 'control.css'), 'utf8');
+  const styleCss = fs.readFileSync(path.join(root, 'css', 'style.css'), 'utf8');
+  const controlHtml = fs.readFileSync(path.join(root, 'control.html'), 'utf8');
+  const broadcastHtml = fs.readFileSync(path.join(root, 'broadcast.html'), 'utf8');
+
+  assert.ok(controlCss.includes('-webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);'));
+  assert.ok(controlCss.includes('-webkit-backdrop-filter: blur(8px);'));
+  assert.ok(styleCss.includes('-webkit-user-select: none;'));
+  assert.ok(styleCss.includes('-webkit-backdrop-filter: blur(12px);'));
+  assert.ok(broadcastHtml.includes('-webkit-user-select: none;'));
+
+  assert.doesNotMatch(controlHtml, /\bstyle="/i, 'control.html should have no inline style attributes');
+  assert.doesNotMatch(broadcastHtml, /\bstyle="/i, 'broadcast.html should have no inline style attributes');
+
+  const inputs = controlHtml.match(/<(input|select)\b[^>]*>/g) || [];
+  const missingAria = inputs.filter(tag => !/\baria-label=/.test(tag));
+  assert.deepEqual(missingAria, [], 'All form inputs and selects in control.html must have aria-label');
+});
