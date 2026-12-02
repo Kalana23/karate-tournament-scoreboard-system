@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WKF Broadcast Overlay — OBS Score Bug</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: transparent;
+    color: #ffffff;
+    font-family: 'Segoe UI', system-ui, -apple-system, Roboto, Arial, sans-serif;
+    user-select: none;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Chroma key / transparency background modes (isolated from control.html theme) */
+  body[data-bg="transparent"] { background: transparent !important; }
+  body[data-bg="green"]       { background: #00b140 !important; }
+  body[data-bg="blue"]        { background: #0047bb !important; }
+
+  .hidden, [hidden] { display: none !important; }
+
+  /* Viewport container supporting Lower-Third (bottom) and Top-Left compact bug */
+  #obs-stage {
+    position: fixed;
+    inset: 0;
+    padding: 28px 36px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    pointer-events: none;
+    transition: padding 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  body[data-position="top-left"] #obs-stage {
+    justify-content: flex-start;
+    align-items: flex-start;
+    padding: 22px 26px;
+  }
+
+  /* Main broadcast bug wrapper */
+  #score-bug-wrap {
+    width: min(1040px, 94vw);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1), transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  body[data-position="top-left"] #score-bug-wrap {
+    width: min(760px, 76vw);
+    align-items: flex-start;
+  }
+
+  /* ---- Slide-In Animated Banners (Medical / Hantei / Winner) ---- */
+  #obs-banners {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  body[data-position="top-left"] #obs-banners {
+    align-items: flex-start;
+  }
+
+  .obs-banner {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 7px 20px;
+    border-radius: 999px;
+    font-weight: 900;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    overflow: hidden;
+    border: 0 solid transparent;
+    transition: opacity 0.28s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), max-height 0.28s ease, padding 0.28s ease;
+  }
+  .obs-banner.open {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    max-height: 60px;
+    padding: 7px 22px;
+    border-width: 2px;
+  }
+
+  #obs-medical-banner {
+    background: linear-gradient(90deg, rgba(6, 78, 59, 0.96), rgba(4, 120, 87, 0.96));
+    border-color: #34d399;
+    color: #ecfdf5;
+  }
+  #obs-medical-banner.urgent {
+    background: linear-gradient(90deg, rgba(127, 29, 29, 0.98), rgba(185, 28, 28, 0.98));
+    border-color: #fca5a5;
+    animation: obs-pulse 0.6s ease-in-out infinite;
+  }
+  #obs-medical-count {
+    font-size: 22px;
+    font-variant-numeric: tabular-nums;
+    background: rgba(0, 0, 0, 0.45);
+    padding: 1px 10px;
+    border-radius: 6px;
+    color: #fde047;
+  }
+
+  #obs-hantei-banner {
+    background: linear-gradient(90deg, #1c1002, #78350f, #1c1002);
+    border-color: #fbbf24;
+    color: #fef08a;
+    animation: obs-glow 1.5s ease-in-out infinite;
+  }
+
+  #obs-winner-banner {
+    background: linear-gradient(90deg, rgba(15, 23, 42, 0.97), rgba(30, 41, 59, 0.97));
+    border-color: #facc15;
+    color: #ffffff;
+  }
+  #obs-winner-banner[data-corner="aka"] {
+    background: linear-gradient(90deg, #7f1d1d, #b91c1c, #450a0a);
+    border-color: #fde047;
+  }
+  #obs-winner-banner[data-corner="ao"] {
+    background: linear-gradient(90deg, #1e3a8a, #1d4ed8, #172554);
+    border-color: #fde047;
+  }
+  .winner-pill-tag {
+    background: #facc15;
+    color: #0f172a;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 900;
+  }
+  .winner-reason-text {
+    color: #fde047;
+    font-size: 11px;
+    font-weight: 700;
+    opacity: 0.95;
+  }
+
+  /* ---- Team Kumite Series Header Bar ---- */
+  #obs-team-strip {
+    width: 100%;
+    background: rgba(10, 14, 22, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 8px;
+    padding: 4px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  }
+  .team-wins-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .team-wins-count {
+    font-size: 15px;
+    font-weight: 900;
+    padding: 1px 8px;
+    border-radius: 5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .team-wins-aka { background: #dc2626; color: #fff; }
+  .team-wins-ao  { background: #2563eb; color: #fff; }
+  #obs-team-bouts {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .obs-bout-dot {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #cbd5e1;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+  }
+  .obs-bout-dot[data-winner="aka"] { background: #b91c1c; color: #fff; border-color: #f87171; }
+  .obs-bout-dot[data-winner="ao"]  { background: #1d4ed8; color: #fff; border-color: #60a5fa; }
+
+  /* ---- Meta Ribbon (Logo + Tatami + Category + Bout) ---- */
+  #obs-meta-bar {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: linear-gradient(90deg, rgba(12, 16, 26, 0.94), rgba(20, 26, 40, 0.94));
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-bottom: none;
+    border-radius: 10px 10px 0 0;
+    padding: 5px 14px;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    box-shadow: 0 -2px 14px rgba(0, 0, 0, 0.35);
+  }
+  .meta-left, .meta-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  #obs-logo {
+    height: 22px;
+    max-width: 68px;
+    object-fit: contain;
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 4px;
+    padding: 1px 4px;
+  }
+  .meta-pill {
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #e2e8f0;
+    white-space: nowrap;
+  }
+  .meta-pill-gold {
+    background: rgba(250, 204, 21, 0.18);
+    color: #fde047;
+    border: 1px solid rgba(250, 204, 21, 0.4);
+  }
+  #obs-category {
+    color: #f8fafc;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ---- Main TV Lower-Third Score Bug ---- */
+  #obs-bug {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: stretch;
+    background: rgba(9, 12, 20, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 0 0 12px 12px;
+    overflow: hidden;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+  }
+
+  .bug-side {
+    display: flex;
+    align-items: stretch;
+    min-width: 0;
+    position: relative;
+  }
+  .bug-aka {
+    background: linear-gradient(105deg, rgba(185, 28, 28, 0.96) 0%, rgba(127, 29, 29, 0.96) 65%, rgba(69, 10, 10, 0.98) 100%);
+    border-left: 6px solid #ff4d4f;
+  }
+  .bug-ao {
+    flex-direction: row-reverse;
+    background: linear-gradient(255deg, rgba(29, 78, 216, 0.96) 0%, rgba(30, 58, 138, 0.96) 65%, rgba(23, 37, 84, 0.98) 100%);
+    border-right: 6px solid #3b82f6;
+  }
+
+  .bug-info {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+  }
+  .bug-ao .bug-info {
+    align-items: flex-end;
+    text-align: right;
+  }
+
+  .bug-name-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .bug-ao .bug-name-row {
+    flex-direction: row-reverse;
+  }
+
+  .bug-country {
+    font-size: 11px;
+    font-weight: 900;
+    letter-spacing: 0.08em;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.42);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    color: #f8fafc;
+    flex-shrink: 0;
+  }
+  .bug-name {
+    font-size: 18px;
+    font-weight: 900;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+  }
+  body[data-position="top-left"] .bug-name {
+    font-size: 15px;
+  }
+
+  .bug-senshu {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: #facc15;
+    color: #0f172a;
+    font-size: 11px;
+    font-weight: 900;
+    padding: 1px 6px;
+    border-radius: 999px;
+    box-shadow: 0 0 12px rgba(250, 204, 21, 0.85);
+    flex-shrink: 0;
+    letter-spacing: 0.05em;
+  }
+
+  .bug-subrow {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 16px;
+  }
+  .bug-ao .bug-subrow {
+    flex-direction: row-reverse;
+  }
+
+  .bug-kata-tag {
+    font-size: 11px;
+    font-weight: 800;
+    color: #fde047;
+    background: rgba(0, 0, 0, 0.35);
+    padding: 1px 7px;
+    border-radius: 4px;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 240px;
+  }
+  .bug-roster {
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.82);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 260px;
+  }
+
+  /* Penalty dots */
+  .pen-dots {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .pen-dot {
+    font-size: 9px;
+    font-weight: 900;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: rgba(0, 0, 0, 0.35);
+    color: rgba(255, 255, 255, 0.32);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    transition: all 0.2s ease;
+  }
+  .pen-dot.warn {
+    background: #eab308;
+    color: #09090b;
+    border-color: #fef08a;
+    box-shadow: 0 0 8px rgba(234, 179, 8, 0.75);
+  }
+  .pen-dot.danger {
+    background: #ef4444;
+    color: #ffffff;
+    border-color: #fecaca;
+    box-shadow: 0 0 10px rgba(239, 68, 68, 0.85);
+  }
+
+  /* Score Tile */
+  .bug-score-box {
+    min-width: 78px;
+    padding: 6px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.36);
+    border-left: 1px solid rgba(255, 255, 255, 0.16);
+    border-right: 1px solid rgba(255, 255, 255, 0.16);
+  }
+  .bug-score {
+    font-size: 38px;
+    font-weight: 900;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+    transition: transform 0.18s ease, color 0.2s ease;
+  }
+  body[data-position="top-left"] .bug-score {
+    font-size: 30px;
+  }
+  .bug-score.winner-glow {
+    color: #fde047;
+    animation: obs-winner-blink 0.85s ease-in-out infinite;
+  }
+
+  /* ---- Center Clock / Flags Pod ---- */
+  #obs-center-pod {
+    min-width: 176px;
+    padding: 6px 14px;
+    background: linear-gradient(180deg, #0f172a, #020617);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+  }
+  body[data-position="top-left"] #obs-center-pod {
+    min-width: 142px;
+    padding: 5px 10px;
+  }
+
+  #obs-timer {
+    font-size: 34px;
+    font-weight: 900;
+    line-height: 1;
+    letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    color: #ffffff;
+  }
+  body[data-position="top-left"] #obs-timer {
+    font-size: 26px;
+  }
+  #obs-timer .ms {
+    font-size: 0.52em;
+    color: #facc15;
+    margin-left: 1px;
+  }
+  #obs-timer.atoshi {
+    color: #f59e0b;
+    animation: obs-pulse 0.9s ease-in-out infinite;
+  }
+  #obs-timer.ended {
+    color: #ef4444;
+  }
+
+  #obs-clock-label {
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: #94a3b8;
+  }
+
+  /* Kata 5-Judge Flag Dots inside center pod */
+  #obs-flags-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 2px;
+  }
+  .obs-flag-dot {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.12);
+    border: 2px solid rgba(255, 255, 255, 0.25);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 8px;
+    font-weight: 900;
+    color: #94a3b8;
+    transition: all 0.2s ease;
+  }
+  .obs-flag-dot[data-flag="aka"] {
+    background: #dc2626;
+    border-color: #fca5a5;
+    color: #fff;
+    box-shadow: 0 0 8px rgba(220, 38, 38, 0.8);
+  }
+  .obs-flag-dot[data-flag="ao"] {
+    background: #2563eb;
+    border-color: #93c5fd;
+    color: #fff;
+    box-shadow: 0 0 8px rgba(37, 99, 235, 0.8);
+  }
+
+  /* Kata Point Breakdown Footer Strip */
+  #obs-kata-points-strip {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .kata-marks-bar {
+    background: rgba(9, 12, 20, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 8px;
+    padding: 4px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+  }
+  .kata-mark-pill {
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #f8fafc;
+  }
+  .kata-mark-pill.dropped {
+    opacity: 0.45;
+    text-decoration: line-through;
+  }
+
+  /* Mode visibility rules */
+  body:not([data-mode="team_kumite"]) [data-team-kumite],
+  body:not([data-mode="team_kata"]) [data-team-kata],
+  body:not([data-mode="kata"]):not([data-mode="team_kata"]) [data-kata],
+  body[data-mode="kata"] [data-kumite],
+  body[data-mode="team_kata"] [data-kumite] {
+    display: none !important;
+  }
+
+  @keyframes obs-pulse {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: 0.65; }
+  }
+  @keyframes obs-glow {
+    0%, 100% { box-shadow: 0 0 12px rgba(251, 191, 36, 0.55); }
+    50%      { box-shadow: 0 0 28px rgba(251, 191, 36, 0.95); }
+  }
+  @keyframes obs-winner-blink {
+    0%, 100% { opacity: 1; text-shadow: 0 0 18px rgba(253, 224, 71, 0.95); }
+    50%      { opacity: 0.3; text-shadow: none; }
+  }
+</style>
+</head>
+<body data-mode="kumite" data-bg="transparent" data-position="bottom">
+  <div id="obs-stage">
+    <div id="score-bug-wrap">
+
+      <!-- Slide-in Animated Event Banners -->
+      <div id="obs-banners">
+        <div id="obs-medical-banner" class="obs-banner" role="status">
+          <span>⚕ 10s MEDICAL TIMEOUT</span>
+          <span id="obs-medical-count">10</span>
+        </div>
+        <div id="obs-hantei-banner" class="obs-banner" role="status">
+          <span>⚖ HANTEI — REFEREE DECISION</span>
+        </div>
+        <div id="obs-winner-banner" class="obs-banner" data-corner="" role="status">
+          <span class="winner-pill-tag" id="obs-winner-corner">WINNER</span>
+          <span id="obs-winner-name">COMPETITOR</span>
+          <span class="winner-reason-text" id="obs-winner-reason"></span>
+        </div>
+      </div>
+
+      <!-- Team Kumite Series Header -->
+      <div id="obs-team-strip" data-team-kumite>
+        <div class="team-wins-tag">
+          <span>AKA TEAM</span>
+          <span id="obs-aka-team-wins" class="team-wins-count team-wins-aka">0</span>
+        </div>
+        <div id="obs-team-bouts"></div>
+        <div class="team-wins-tag">
+          <span id="obs-ao-team-wins" class="team-wins-count team-wins-ao">0</span>
+          <span>AO TEAM</span>
+        </div>
+      </div>
+
+      <!-- Broadcast Score Bug Card -->
+      <div style="width:100%">
+        <div id="obs-meta-bar">
+          <div class="meta-left">
+            <img id="obs-logo" alt="Tournament Logo" class="hidden">
+            <span id="obs-tatami" class="meta-pill">TATAMI 1</span>
+            <span id="obs-mode-badge" class="meta-pill meta-pill-gold">KUMITE</span>
+            <span id="obs-category">Cadet | -52kg</span>
+          </div>
+          <div class="meta-right">
+            <span id="obs-bout" class="meta-pill">BOUT #14</span>
+            <span id="obs-round" class="meta-pill">R1 ELIM</span>
+          </div>
+        </div>
+
+        <div id="obs-bug">
+          <!-- AKA (RED) -->
+          <div class="bug-side bug-aka">
+            <div class="bug-info">
+              <div class="bug-name-row">
+                <span id="obs-aka-country" class="bug-country">SRI</span>
+                <span id="obs-aka-name" class="bug-name">AKA COMPETITOR</span>
+                <span id="obs-aka-senshu" data-kumite class="bug-senshu hidden">★ SENSHU</span>
+              </div>
+              <div class="bug-subrow">
+                <div data-kumite class="pen-dots">
+                  <span id="obs-aka-ch1" class="pen-dot">C1</span>
+                  <span id="obs-aka-ch2" class="pen-dot">C2</span>
+                  <span id="obs-aka-ch3" class="pen-dot">C3</span>
+                  <span id="obs-aka-hc"  class="pen-dot">HC</span>
+                  <span id="obs-aka-h"   class="pen-dot">H</span>
+                </div>
+                <span id="obs-aka-kata" data-kata class="bug-kata-tag">KATA</span>
+                <span id="obs-aka-roster" data-team-kata class="bug-roster"></span>
+              </div>
+            </div>
+            <div class="bug-score-box">
+              <span id="obs-aka-score" class="bug-score">0</span>
+            </div>
+          </div>
+
+          <!-- CENTER TIMER / KATA FLAGS POD -->
+          <div id="obs-center-pod">
+            <div id="obs-timer">2:00<span id="obs-timer-ms" class="ms">.00</span></div>
+            <div id="obs-flags-row" data-kata class="hidden"></div>
+            <div id="obs-clock-label">MATCH CLOCK</div>
+          </div>
+
+          <!-- AO (BLUE) -->
+          <div class="bug-side bug-ao">
+            <div class="bug-info">
+              <div class="bug-name-row">
+                <span id="obs-ao-country" class="bug-country">JPN</span>
+                <span id="obs-ao-name" class="bug-name">AO COMPETITOR</span>
+                <span id="obs-ao-senshu" data-kumite class="bug-senshu hidden">★ SENSHU</span>
+              </div>
+              <div class="bug-subrow">
+                <div data-kumite class="pen-dots">
+                  <span id="obs-ao-ch1" class="pen-dot">C1</span>
+                  <span id="obs-ao-ch2" class="pen-dot">C2</span>
+                  <span id="obs-ao-ch3" class="pen-dot">C3</span>
+                  <span id="obs-ao-hc"  class="pen-dot">HC</span>
+                  <span id="obs-ao-h"   class="pen-dot">H</span>
+                </div>
+                <span id="obs-ao-kata" data-kata class="bug-kata-tag">KATA</span>
+                <span id="obs-ao-roster" data-team-kata class="bug-roster"></span>
+              </div>
+            </div>
+            <div class="bug-score-box">
+              <span id="obs-ao-score" class="bug-score">0</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Optional Kata Judge Points Strip -->
+      <div id="obs-kata-points-strip" data-kata class="hidden">
+        <div id="obs-kata-marks-aka" class="kata-marks-bar"></div>
+        <div id="obs-kata-marks-ao" class="kata-marks-bar"></div>
+      </div>
+
+    </div>
+  </div>
+
+  <script src="js/tournament.js"></script>
+  <script src="js/broadcast.js"></script>
+</body>
+</html>

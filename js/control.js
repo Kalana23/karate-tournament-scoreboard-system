@@ -7,15 +7,18 @@
 
 'use strict';
 
-// Detect Electron IPC safely
+// Detect Electron Preload API (contextIsolation) with legacy ipcRenderer fallback
+const nativeAPI = (typeof window !== 'undefined' && window.electronAPI) ? window.electronAPI : null;
 let ipc = null;
-try {
-  if (typeof window !== 'undefined' && window.require) {
-    const electron = window.require('electron');
-    ipc = electron.ipcRenderer;
+if (!nativeAPI) {
+  try {
+    if (typeof window !== 'undefined' && window.require) {
+      const electron = window.require('electron');
+      ipc = electron.ipcRenderer;
+    }
+  } catch (e) {
+    ipc = null;
   }
-} catch (e) {
-  ipc = null;
 }
 
 /* ============================================================
@@ -609,22 +612,45 @@ function playEmergencyAlarm() {
 
 function broadcastBuzzer(type) {
   const ev = { ts: Date.now(), type };
-  // 1. Direct Electron IPC
-  if (ipc) ipc.send('broadcast-buzzer-instant', ev);
+  // 1. Direct Electron IPC (Preload API or legacy ipcRenderer)
+  if (nativeAPI) nativeAPI.broadcastBuzzer(ev);
+  else if (ipc) ipc.send('broadcast-buzzer-instant', ev);
   // 2. localStorage fallback
   try {
     localStorage.setItem('karateBuzzerEvent', JSON.stringify(ev));
   } catch (e) {}
 }
 
-function sendAudioConfig(audio) {
-  if (ipc) ipc.send('broadcast-buzzer-instant', { type: 'audio-config', audio, ts: Date.now() });
+function sendAudioConfig(audioOrObj) {
+  const ev = (audioOrObj && typeof audioOrObj === 'object')
+    ? { type: 'audio-config', ...audioOrObj, ts: Date.now() }
+    : { type: 'audio-config', audio: audioOrObj, ts: Date.now() };
+  if (nativeAPI) nativeAPI.broadcastBuzzer(ev);
+  else if (ipc) ipc.send('broadcast-buzzer-instant', ev);
+}
+
+async function decodeAudioFromUrl(url) {
+  try {
+    if (!url) { customAudioBuffer = null; return false; }
+    initAudio();
+    const res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) return false;
+    const arrayBuf = await res.arrayBuffer();
+    customAudioBuffer = await audioCtx.decodeAudioData(arrayBuf);
+    return true;
+  } catch (e) {
+    console.warn('Could not decode disk buzzer URL:', e);
+    return false;
+  }
 }
 
 async function loadCustomBuzzerOnStartup() {
   try {
+    if (nativeAPI?.loadAssetsConfig) {
+      // Loaded centrally via loadNativeAssetsOnStartup()
+      return;
+    }
     if (localStorage.getItem('customBuzzerDisabled') === 'true') return;
-    // Prefer the latest upload; legacy native storage can contain several files.
     let audio = localStorage.getItem('customBuzzerAudio');
     if (!audio && ipc) audio = await ipc.invoke('load-buzzer');
     if (audio) {
@@ -738,13 +764,16 @@ function loadBoutFromCsv(boutNum) {
 
 async function handleLoadCsvButton() {
   // If in Electron, use native dialog
-  if (ipc) {
+  if (nativeAPI?.openCsvDialog || ipc) {
     try {
-      const res = await ipc.invoke('open-csv-dialog');
+      const res = nativeAPI?.openCsvDialog
+        ? await nativeAPI.openCsvDialog()
+        : await ipc.invoke('open-csv-dialog');
       if (res && !res.canceled && res.content) {
         processCsvContent(res.content, res.path);
         return;
       }
+      if (res?.canceled) return;
     } catch (e) {}
   }
   // Browser fallback
@@ -775,6 +804,40 @@ function processCsvContent(content, filename) {
   if (curBout) loadBoutFromCsv(curBout);
 }
 
+function showToast(message, options = {}) {
+  const container = document.getElementById('toast-container');
+  if (!container) return;
+  const item = document.createElement('div');
+  item.className = 'toast-item' + (options.error ? ' toast-error' : '');
+
+  const msg = document.createElement('span');
+  msg.className = 'toast-msg';
+  msg.textContent = message;
+  item.appendChild(msg);
+
+  if (options.actionLabel && typeof options.onAction === 'function') {
+    const actionBtn = document.createElement('button');
+    actionBtn.type = 'button';
+    actionBtn.textContent = options.actionLabel;
+    actionBtn.addEventListener('click', () => {
+      options.onAction();
+      item.remove();
+    });
+    item.appendChild(actionBtn);
+  }
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.textContent = '×';
+  closeBtn.setAttribute('aria-label', 'Dismiss notification');
+  closeBtn.addEventListener('click', () => item.remove());
+  item.appendChild(closeBtn);
+
+  container.appendChild(item);
+  const timeout = options.duration ?? 6500;
+  if (timeout > 0) setTimeout(() => { item.remove(); }, timeout);
+}
+
 async function exportMatchResult() {
   const resultState = Tournament.viewState(createStatePayload());
   const akaName = document.getElementById('input-aka-name')?.value || 'AKA';
@@ -790,11 +853,13 @@ async function exportMatchResult() {
     .map(value => '"' + String(value).replace(/"/g, '""') + '"').join(',');
 
   // 1. Electron Native FS write
-  if (ipc) {
+  if (nativeAPI?.exportResult || ipc) {
     try {
-      const res = await ipc.invoke('export-result', csvRow);
-      if (res.success) {
-        alert(`Match result saved successfully!\nFile: ${res.path}`);
+      const res = nativeAPI?.exportResult
+        ? await nativeAPI.exportResult(csvRow)
+        : await ipc.invoke('export-result', csvRow);
+      if (res?.success) {
+        showToast(`CSV Result saved: ${res.path}`);
         addAudit(nowHHMMSS(), `Result exported to ${res.path}`, 'CSV');
         return;
       }
@@ -812,9 +877,58 @@ async function exportMatchResult() {
     a.download = `bout_${STATE.boutNumber}_result.csv`;
     a.click();
     URL.revokeObjectURL(url);
+    showToast(`Downloaded bout_${STATE.boutNumber}_result.csv`);
     addAudit(nowHHMMSS(), `Result exported (Downloaded CSV)`, 'CSV');
   } catch (e) {
-    alert('Export failed: ' + e.message);
+    showToast('Export failed: ' + e.message, { error: true });
+  }
+}
+
+function buildPdfReportPayload() {
+  const payload = createStatePayload();
+  const view = Tournament.viewState(payload);
+  return {
+    ...payload,
+    displayAkaScore: view.akaScore,
+    displayAoScore: view.aoScore,
+    winner: view.winner,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+async function exportMatchPdf() {
+  const reportData = buildPdfReportPayload();
+  if (!nativeAPI?.exportMatchPdf && !ipc) {
+    showToast('PDF Export requires the Electron desktop app. Use browser Print (Ctrl+P) instead.', { error: true });
+    return;
+  }
+  try {
+    const res = nativeAPI?.exportMatchPdf
+      ? await nativeAPI.exportMatchPdf(reportData)
+      : await ipc.invoke('export-match-pdf', reportData);
+    if (res?.canceled) return;
+    if (res?.success) {
+      addAudit(nowHHMMSS(), `PDF Report saved: ${res.path}`, 'PDF');
+      showToast(`Official PDF saved: ${res.path}`, {
+        actionLabel: '🖨 Print Directly',
+        duration: 9000,
+        onAction: async () => {
+          try {
+            const pRes = nativeAPI?.printMatchReport
+              ? await nativeAPI.printMatchReport(reportData)
+              : await ipc.invoke('print-match-report', reportData);
+            if (pRes?.success) addAudit(nowHHMMSS(), 'Official Report sent to printer', 'PRT');
+            else if (pRes?.error && pRes.error !== 'cancelled') showToast('Print failed: ' + pRes.error, { error: true });
+          } catch (err) {
+            showToast('Print failed: ' + err.message, { error: true });
+          }
+        },
+      });
+    } else {
+      showToast('PDF export failed: ' + (res?.error || 'Unknown error'), { error: true });
+    }
+  } catch (e) {
+    showToast('PDF export failed: ' + e.message, { error: true });
   }
 }
 
@@ -872,7 +986,8 @@ function broadcastState(force = false, requireStorage = false) {
     if (requireStorage) return false;
   }
 
-  if (ipc) ipc.send('broadcast-state-instant', payload);
+  if (nativeAPI) nativeAPI.broadcastState(payload);
+  else if (ipc) ipc.send('broadcast-state-instant', payload);
   return stored;
 }
 
@@ -1187,7 +1302,7 @@ document.addEventListener('fullscreenchange', () => {
 });
 
 /* ============================================================
-   SECTION 16: SETTINGS MODAL
+   SECTION 16: SETTINGS MODAL, NATIVE ASSETS & OBS CONTROLS
    ============================================================ */
 const LOGO_FIELDS = {
   mainHeader: 'main-header',
@@ -1198,9 +1313,22 @@ const LOGO_FIELDS = {
   associationPartner: 'association-partner',
 };
 const LOGO_DATA_URL = /^data:image\/(?:png|jpeg|svg\+xml);base64,[A-Za-z0-9+/]+={0,2}$/;
+const LOGO_LOCAL_URL = /^http:\/\/(?:localhost|127\.0\.0\.1):\d+\/assets\/logos\/[A-Za-z0-9._%-]+(?:\?v=\d+)?$/;
 const MAX_LOGO_BYTES = 200 * 1024;
+const MAX_DISK_LOGO_BYTES = 10 * 1024 * 1024;
+
 let draftLogos = null;
 const pendingLogos = new Map();
+const savedLogoNames = {};
+const stagedDiskLogos = new Map(); // slot -> { file, previewUrl, filename, removed }
+
+let broadcastOptions = { bg: 'transparent', position: 'bottom' };
+
+function isValidLogoSource(source) {
+  if (typeof source !== 'string' || !source) return false;
+  if (LOGO_LOCAL_URL.test(source)) return true;
+  return source.length <= 280000 && LOGO_DATA_URL.test(source);
+}
 
 function logoMessage(message = '') {
   const el = document.getElementById('logo-settings-status');
@@ -1216,13 +1344,24 @@ function updateLogoPreview(key, filename) {
   const suffix = LOGO_FIELDS[key];
   const preview = document.getElementById(`preview-logo-${suffix}`);
   const label = document.getElementById(`filename-logo-${suffix}`);
-  const source = draftLogos?.[key] || '';
+  const staged = stagedDiskLogos.get(key);
+  const source = staged ? (staged.removed ? '' : staged.previewUrl) : (draftLogos?.[key] || '');
   if (preview) {
     preview.classList.toggle('hidden', !source);
     if (source) preview.src = source;
     else preview.removeAttribute('src');
   }
-  if (label) label.textContent = filename || (source ? 'Saved logo' : 'No logo selected');
+  const displayName = filename || (staged && !staged.removed ? staged.filename : '') || (source ? (savedLogoNames[key] || 'Saved logo') : 'No logo selected');
+  if (label) label.textContent = displayName;
+}
+
+function clearStagedDiskLogos() {
+  for (const entry of stagedDiskLogos.values()) {
+    if (entry?.previewUrl && entry.previewUrl.startsWith('blob:')) {
+      try { URL.revokeObjectURL(entry.previewUrl); } catch (_) {}
+    }
+  }
+  stagedDiskLogos.clear();
 }
 
 function restoreLogos() {
@@ -1230,7 +1369,7 @@ function restoreLogos() {
     const saved = JSON.parse(localStorage.getItem('karateMatchState'))?.logos;
     for (const key of Object.keys(LOGO_FIELDS)) {
       const source = saved?.[key];
-      if (typeof source === 'string' && source.length <= 280000 && LOGO_DATA_URL.test(source)) {
+      if (isValidLogoSource(source)) {
         STATE.logos[key] = source;
       }
     }
@@ -1259,6 +1398,15 @@ function readLogo(file) {
   });
 }
 
+function validateImageBlobUrl(blobUrl) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(blobUrl);
+    image.onerror = () => reject(new Error('This image could not be displayed. Choose another file.'));
+    image.src = blobUrl;
+  });
+}
+
 async function handleLogoUpload(key, input) {
   const file = input.files?.[0];
   if (!file || !draftLogos) return;
@@ -1271,6 +1419,30 @@ async function handleLogoUpload(key, input) {
     if (!['image/png', 'image/jpeg', 'image/svg+xml'].includes(file.type)) {
       throw new Error('Choose a PNG, JPEG, or SVG image.');
     }
+
+    // Native Electron disk storage path (no 200KB Base64 localStorage quota limit)
+    if (nativeAPI?.saveAsset) {
+      if (file.size > MAX_DISK_LOGO_BYTES) throw new Error('Each logo must be 10 MB or smaller.');
+      const previewUrl = URL.createObjectURL(file);
+      try {
+        await validateImageBlobUrl(previewUrl);
+      } catch (err) {
+        URL.revokeObjectURL(previewUrl);
+        throw err;
+      }
+      if (pendingLogos.get(key) !== token || !draftLogos) {
+        URL.revokeObjectURL(previewUrl);
+        return;
+      }
+      const prevStaged = stagedDiskLogos.get(key);
+      if (prevStaged?.previewUrl?.startsWith('blob:')) URL.revokeObjectURL(prevStaged.previewUrl);
+      stagedDiskLogos.set(key, { file, previewUrl, filename: file.name, removed: false });
+      draftLogos[key] = previewUrl;
+      updateLogoPreview(key, file.name);
+      return;
+    }
+
+    // Browser / unit-test fallback (Base64 data URL)
     if (file.size > MAX_LOGO_BYTES) throw new Error('Each logo must be 200 KB or smaller.');
     const source = await readLogo(file);
     if (pendingLogos.get(key) !== token || !draftLogos) return;
@@ -1295,12 +1467,91 @@ function initLogoInputs() {
       if (!draftLogos) return;
       pendingLogos.delete(key);
       draftLogos[key] = '';
+      if (nativeAPI?.removeAsset) {
+        const prev = stagedDiskLogos.get(key);
+        if (prev?.previewUrl?.startsWith('blob:')) URL.revokeObjectURL(prev.previewUrl);
+        stagedDiskLogos.set(key, { removed: true });
+      }
       if (input) input.value = '';
-      updateLogoPreview(key);
+      updateLogoPreview(key, 'No logo selected');
       updateLogoSaveButton();
       logoMessage('');
     });
   }
+}
+
+function setSettingsTab(tabName) {
+  const tabs = ['general', 'obs', 'shortcuts'];
+  if (!tabs.includes(tabName)) tabName = 'general';
+  if (tabName !== 'shortcuts') cancelKeymapRebind();
+  document.querySelectorAll?.('[data-settings-tab]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.settingsTab === tabName));
+  });
+  for (const t of tabs) {
+    const panel = document.getElementById(`settings-tab-${t}`);
+    if (panel) panel.hidden = t !== tabName;
+  }
+}
+
+function renderBroadcastControls() {
+  document.querySelectorAll?.('[data-obs-bg]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.obsBg === broadcastOptions.bg));
+  });
+  document.querySelectorAll?.('[data-obs-pos]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.obsPos === broadcastOptions.position));
+  });
+}
+
+function updateBroadcastOptions(partial) {
+  broadcastOptions = {
+    bg: ['transparent', 'green', 'blue'].includes(partial.bg) ? partial.bg : broadcastOptions.bg,
+    position: ['bottom', 'top-left'].includes(partial.position) ? partial.position : broadcastOptions.position,
+  };
+  renderBroadcastControls();
+  if (nativeAPI?.updateBroadcastOptions) {
+    nativeAPI.updateBroadcastOptions(broadcastOptions);
+  }
+  try {
+    localStorage.setItem('karateBroadcastOptions', JSON.stringify(broadcastOptions));
+  } catch (_) {}
+}
+
+async function openBroadcastOverlay() {
+  if (nativeAPI?.openBroadcastWindow) {
+    try {
+      const res = await nativeAPI.openBroadcastWindow();
+      if (res?.url) {
+        const urlInput = document.getElementById('obs-url-input');
+        if (urlInput) urlInput.value = res.url;
+      }
+      addAudit(nowHHMMSS(), 'OBS Broadcast Overlay Window Opened', 'OBS');
+      return;
+    } catch (e) {
+      showToast('Could not open OBS overlay window: ' + e.message, { error: true });
+      return;
+    }
+  }
+  window.open('broadcast.html', 'WKF_OBS_Overlay', 'width=1280,height=720');
+}
+
+async function refreshBroadcastInfo() {
+  if (!nativeAPI?.getBroadcastInfo) return;
+  try {
+    const info = await nativeAPI.getBroadcastInfo();
+    if (!info) return;
+    const urlInput = document.getElementById('obs-url-input');
+    const statusEl = document.getElementById('obs-server-status');
+    if (urlInput && info.url) urlInput.value = info.url;
+    if (statusEl) {
+      statusEl.textContent = info.running
+        ? `Local Broadcast Server: LIVE on port ${info.port} (SSE Real-Time)`
+        : 'Local Broadcast Server: Offline';
+    }
+    if (info.options) {
+      broadcastOptions = { ...broadcastOptions, ...info.options };
+      renderBroadcastControls();
+    }
+  } catch (_) {}
 }
 
 function openSettingsModal() {
@@ -1313,29 +1564,102 @@ function openSettingsModal() {
   if (gField) gField.value = STATE.pointGapLimit;
   if (cField) cField.value = STATE.customTimeS;
   pendingLogos.clear();
+  clearStagedDiskLogos();
   draftLogos = { ...STATE.logos };
+  draftKeymap = { ...activeKeymap };
+  cancelKeymapRebind();
   for (const [key, suffix] of Object.entries(LOGO_FIELDS)) {
     const input = document.getElementById(`input-logo-${suffix}`);
     if (input) input.value = '';
     updateLogoPreview(key);
   }
+  const hint = document.getElementById('logo-storage-hint');
+  if (hint) {
+    hint.textContent = nativeAPI?.saveAsset
+      ? 'PNG, JPEG or SVG · Stored safely on local disk · Save & Sync to publish'
+      : 'PNG, JPEG or SVG · maximum 200 KB each · Save & Sync to publish';
+  }
   logoMessage('');
   updateLogoSaveButton();
   updateBuzzerUI();
+  renderBroadcastControls();
+  renderKeymapGrid();
+  refreshBroadcastInfo();
+  setSettingsTab('general');
   modal.classList.add('open');
 }
 
 function closeSettingsModal() {
   draftLogos = null;
+  draftKeymap = null;
+  cancelKeymapRebind();
+  clearStagedDiskLogos();
   pendingLogos.clear();
   updateLogoSaveButton();
   document.getElementById('settings-modal')?.classList.remove('open');
 }
 
+async function commitNativeSettings(previous) {
+  const saveBtn = document.getElementById('btn-modal-save');
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const nextLogos = { ...STATE.logos };
+
+    for (const [key, staged] of stagedDiskLogos.entries()) {
+      if (staged.removed) {
+        const res = await nativeAPI.removeAsset(key);
+        if (!res?.success) throw new Error(res?.error || `Failed to remove ${key}`);
+        nextLogos[key] = '';
+        delete savedLogoNames[key];
+      } else if (staged.file) {
+        const buf = await staged.file.arrayBuffer();
+        const ext = staged.file.type === 'image/svg+xml' ? 'svg' : staged.file.type === 'image/jpeg' ? 'jpg' : 'png';
+        const res = await nativeAPI.saveAsset(key, {
+          buffer: new Uint8Array(buf),
+          extension: ext,
+          originalName: staged.filename,
+        });
+        if (!res?.success) throw new Error(res?.error || `Failed to save ${key}`);
+        nextLogos[key] = res.url;
+        savedLogoNames[key] = res.originalName || staged.filename;
+      }
+    }
+
+    STATE.logos = nextLogos;
+    if (draftKeymap) {
+      activeKeymap = { ...draftKeymap };
+      persistKeymapLocal();
+      updateShortcutHints();
+    }
+
+    await nativeAPI.saveConfig({
+      keymap: activeKeymap,
+      broadcastOptions,
+      preferences: {
+        tournamentName: STATE.tournamentName,
+        pointGapLimit: STATE.pointGapLimit,
+        customTimeS: STATE.customTimeS,
+      },
+    });
+
+    broadcastState(true);
+    const tnInput = document.getElementById('edit-tournament-name');
+    if (tnInput) tnInput.value = STATE.tournamentName;
+    closeSettingsModal();
+    addAudit(nowHHMMSS(), 'Settings & Local Assets Synced', 'SET');
+    showToast('Settings saved to local disk & synced.');
+  } catch (err) {
+    Object.assign(STATE, previous);
+    logoMessage('Could not save settings to disk: ' + err.message);
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
 function saveSettings() {
   if (!draftLogos || pendingLogos.size) return;
   const previous = {
-    logos: STATE.logos,
+    logos: { ...STATE.logos },
     tournamentName: STATE.tournamentName,
     pointGapLimit: STATE.pointGapLimit,
     customTimeS: STATE.customTimeS,
@@ -1356,6 +1680,13 @@ function saveSettings() {
     if (v >= 30 && v <= 600) STATE.customTimeS = v;
   }
 
+  // Native Electron disk storage path
+  if (nativeAPI?.saveAsset) {
+    commitNativeSettings(previous);
+    return;
+  }
+
+  // Browser / unit-test synchronous fallback path
   STATE.logos = { ...draftLogos };
   // Explicit Save & Sync publishes even while the automatic arena stream is paused.
   if (!broadcastState(true, true)) {
@@ -1363,70 +1694,348 @@ function saveSettings() {
     logoMessage('Settings could not be saved. Storage may be full or unavailable. Remove a logo or choose smaller images, then try again.');
     return;
   }
+  if (draftKeymap) {
+    activeKeymap = { ...draftKeymap };
+    persistKeymapLocal();
+    updateShortcutHints();
+  }
   const tnInput = document.getElementById('edit-tournament-name');
   if (tnInput) tnInput.value = STATE.tournamentName;
   closeSettingsModal();
   addAudit(nowHHMMSS(), 'Settings Updated', 'SET');
 }
 
+async function loadNativeAssetsOnStartup() {
+  if (!nativeAPI?.loadAssetsConfig) return;
+  try {
+    const cfg = await nativeAPI.loadAssetsConfig();
+    if (!cfg) return;
+
+    // 1. Hydrate disk-backed logos
+    if (cfg.logos) {
+      for (const key of Object.keys(LOGO_FIELDS)) {
+        if (typeof cfg.logos[key] === 'string') {
+          STATE.logos[key] = cfg.logos[key];
+          if (cfg.logoNames?.[key]) savedLogoNames[key] = cfg.logoNames[key];
+        }
+      }
+    }
+
+    // 2. Hydrate preferences
+    if (cfg.preferences) {
+      if (typeof cfg.preferences.tournamentName === 'string' && cfg.preferences.tournamentName.trim()) {
+        STATE.tournamentName = cfg.preferences.tournamentName;
+        const tnInput = document.getElementById('edit-tournament-name');
+        if (tnInput) tnInput.value = STATE.tournamentName;
+      }
+      if (Number.isInteger(cfg.preferences.pointGapLimit)) STATE.pointGapLimit = cfg.preferences.pointGapLimit;
+      if (Number.isInteger(cfg.preferences.customTimeS)) STATE.customTimeS = cfg.preferences.customTimeS;
+    }
+
+    // 3. Hydrate keymap from config.json
+    if (cfg.keymap && typeof cfg.keymap === 'object') {
+      activeKeymap = sanitizeKeymap(cfg.keymap);
+      persistKeymapLocal();
+      updateShortcutHints();
+    }
+
+    // 4. Hydrate broadcast options & OBS server URL
+    if (cfg.broadcastOptions) {
+      broadcastOptions = { ...broadcastOptions, ...cfg.broadcastOptions };
+      renderBroadcastControls();
+    }
+    if (cfg.serverPort) {
+      const urlInput = document.getElementById('obs-url-input');
+      if (urlInput) urlInput.value = `http://localhost:${cfg.serverPort}/broadcast`;
+    }
+
+    // 5. Hydrate disk-backed custom horn audio
+    if (cfg.customHorn?.url) {
+      const ok = await decodeAudioFromUrl(cfg.customHorn.url);
+      if (ok) {
+        sendAudioConfig({ url: cfg.customHorn.url });
+        updateBuzzerUI(`${cfg.customHorn.filename} (stored on local disk)`);
+      }
+    }
+
+    broadcastState(true);
+  } catch (e) {
+    console.warn('Could not load native assets config:', e);
+  }
+}
+
 /* ============================================================
-   SECTION 17: KEYBOARD SHORTCUTS
+   SECTION 17: CUSTOM KEYBOARD SHORTCUTS MAPPER
    ============================================================ */
+const DEFAULT_KEYMAP = {
+  toggleTimer:  'Space',
+  akaYuko:      'KeyQ',
+  akaWazaAri:   'KeyW',
+  akaIppon:     'KeyE',
+  akaUndo:      'KeyZ',
+  aoYuko:       'KeyI',
+  aoWazaAri:    'KeyO',
+  aoIppon:      'KeyP',
+  aoUndo:       'KeyX',
+  medicalTimer: 'KeyM',
+  manualBuzzer: 'KeyB',
+  resetMatch:   'KeyR',
+};
+
+const NUMPAD_KEYMAP = {
+  toggleTimer:  'Numpad0',
+  akaYuko:      'Numpad1',
+  akaWazaAri:   'Numpad2',
+  akaIppon:     'Numpad3',
+  akaUndo:      'NumpadSubtract',
+  aoYuko:       'Numpad4',
+  aoWazaAri:    'Numpad5',
+  aoIppon:      'Numpad6',
+  aoUndo:       'NumpadAdd',
+  medicalTimer: 'NumpadDecimal',
+  manualBuzzer: 'NumpadEnter',
+  resetMatch:   'NumpadDivide',
+};
+
+const KEYMAP_META = [
+  { key: 'toggleTimer',  label: 'Start / Stop Timer' },
+  { key: 'medicalTimer', label: '10s Medical Timer' },
+  { key: 'akaYuko',      label: 'AKA +1 (Yuko)' },
+  { key: 'aoYuko',       label: 'AO +1 (Yuko)' },
+  { key: 'akaWazaAri',   label: 'AKA +2 (Waza-Ari)' },
+  { key: 'aoWazaAri',    label: 'AO +2 (Waza-Ari)' },
+  { key: 'akaIppon',     label: 'AKA +3 (Ippon)' },
+  { key: 'aoIppon',      label: 'AO +3 (Ippon)' },
+  { key: 'akaUndo',      label: 'AKA Undo' },
+  { key: 'aoUndo',       label: 'AO Undo' },
+  { key: 'manualBuzzer', label: 'Manual Horn / Buzzer' },
+  { key: 'resetMatch',   label: 'Reset Bout' },
+];
+
+const IGNORED_REBIND_CODES = new Set([
+  'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight',
+  'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'CapsLock', 'Tab',
+]);
+
+let activeKeymap = { ...DEFAULT_KEYMAP };
+let draftKeymap = null;
+let listeningAction = null;
+let pendingConflict = null; // { targetAction, conflictAction, code }
+
+function sanitizeKeymap(raw) {
+  const clean = { ...DEFAULT_KEYMAP };
+  if (!raw || typeof raw !== 'object') return clean;
+  for (const k of Object.keys(DEFAULT_KEYMAP)) {
+    if (typeof raw[k] === 'string' && raw[k].trim()) clean[k] = raw[k].trim();
+  }
+  return clean;
+}
+
+function restoreKeymapLocal() {
+  try {
+    const raw = localStorage.getItem('karateKeymap');
+    if (raw) activeKeymap = sanitizeKeymap(JSON.parse(raw));
+  } catch (_) {}
+}
+
+function persistKeymapLocal() {
+  try {
+    localStorage.setItem('karateKeymap', JSON.stringify(activeKeymap));
+  } catch (_) {}
+}
+
+function formatKeyCode(code) {
+  if (!code) return '—';
+  if (code === 'Space') return 'Space';
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  if (code === 'NumpadAdd') return 'Num +';
+  if (code === 'NumpadSubtract') return 'Num -';
+  if (code === 'NumpadMultiply') return 'Num *';
+  if (code === 'NumpadDivide') return 'Num /';
+  if (code === 'NumpadDecimal') return 'Num .';
+  if (code === 'NumpadEnter') return 'Num Enter';
+  if (code.startsWith('Numpad')) return 'Num ' + code.slice(6);
+  return code;
+}
+
+function updateShortcutHints() {
+  const k = activeKeymap;
+  const hintsEl = document.getElementById('shortcut-hints');
+  if (hintsEl) {
+    hintsEl.textContent = `${formatKeyCode(k.toggleTimer)}: timer · ${formatKeyCode(k.akaYuko)}/${formatKeyCode(k.akaWazaAri)}/${formatKeyCode(k.akaIppon)}: AKA · ${formatKeyCode(k.aoYuko)}/${formatKeyCode(k.aoWazaAri)}/${formatKeyCode(k.aoIppon)}: AO · ${formatKeyCode(k.akaUndo)}/${formatKeyCode(k.aoUndo)}: undo · ${formatKeyCode(k.medicalTimer)}: 10s med · ${formatKeyCode(k.manualBuzzer)}: horn`;
+  }
+  const medBtn = document.getElementById('btn-medical-timer');
+  if (medBtn) medBtn.title = `10-second medical timer (${formatKeyCode(k.medicalTimer)})`;
+  const hornBtn = document.getElementById('btn-manual-buzzer');
+  if (hornBtn) hornBtn.textContent = `MANUAL HORN / ${formatKeyCode(k.manualBuzzer)}`;
+}
+
+function cancelKeymapRebind() {
+  listeningAction = null;
+  pendingConflict = null;
+  const bar = document.getElementById('keymap-conflict-bar');
+  if (bar) bar.classList.add('hidden');
+  if (draftKeymap) renderKeymapGrid();
+}
+
+function renderKeymapGrid() {
+  const grid = document.getElementById('keymap-grid');
+  if (!grid || !draftKeymap) return;
+  grid.innerHTML = '';
+  for (const item of KEYMAP_META) {
+    const row = document.createElement('div');
+    row.className = 'keymap-row' + (listeningAction === item.key ? ' listening' : '');
+
+    const label = document.createElement('span');
+    label.className = 'grow';
+    label.textContent = item.label;
+
+    const badge = document.createElement('span');
+    badge.className = 'keymap-badge';
+    badge.textContent = listeningAction === item.key ? 'Press key...' : formatKeyCode(draftKeymap[item.key]);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = listeningAction === item.key ? 'Cancel' : 'Rebind';
+    btn.addEventListener('click', () => {
+      if (listeningAction === item.key) {
+        cancelKeymapRebind();
+      } else {
+        pendingConflict = null;
+        document.getElementById('keymap-conflict-bar')?.classList.add('hidden');
+        listeningAction = item.key;
+        renderKeymapGrid();
+      }
+    });
+
+    row.append(label, badge, btn);
+    grid.appendChild(row);
+  }
+}
+
+function handleRebindKeydown(e) {
+  if (!listeningAction || !draftKeymap) return false;
+  e.preventDefault();
+  e.stopPropagation();
+
+  if (e.code === 'Escape') {
+    cancelKeymapRebind();
+    return true;
+  }
+  if (IGNORED_REBIND_CODES.has(e.code)) return true;
+
+  // Check duplicate conflict
+  const conflictAction = Object.keys(draftKeymap).find(
+    k => k !== listeningAction && draftKeymap[k] === e.code
+  );
+  if (conflictAction) {
+    pendingConflict = { targetAction: listeningAction, conflictAction, code: e.code };
+    const conflictMeta = KEYMAP_META.find(m => m.key === conflictAction);
+    const bar = document.getElementById('keymap-conflict-bar');
+    const msg = document.getElementById('keymap-conflict-msg');
+    if (msg) {
+      msg.textContent = `Key "${formatKeyCode(e.code)}" is already bound to "${conflictMeta?.label || conflictAction}". Swap bindings or press another key.`;
+    }
+    if (bar) bar.classList.remove('hidden');
+    return true;
+  }
+
+  draftKeymap[listeningAction] = e.code;
+  cancelKeymapRebind();
+  return true;
+}
+
 function attachKeyboard() {
   document.addEventListener('keydown', e => {
-    const t = e.target;
-    if (document.getElementById('settings-modal')?.classList.contains('open')) {
+    const modalOpen = document.getElementById('settings-modal')?.classList.contains('open');
+    if (modalOpen) {
+      if (listeningAction) {
+        handleRebindKeydown(e);
+        return;
+      }
       if (e.code === 'Escape') closeSettingsModal();
       return;
     }
-    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable) return;
+
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
     if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+
+    const k = activeKeymap;
     if (Tournament.isKata(STATE.mode)) {
-      if (e.code === 'Space' && STATE.mode === 'team_kata') {
-        e.preventDefault(); window.TournamentControl?.bunkaiAction(STATE.bunkaiRunning ? 'stop' : 'start');
-      } else if (e.code === 'KeyB') playManualHorn();
+      if (e.code === k.toggleTimer && STATE.mode === 'team_kata') {
+        e.preventDefault();
+        window.TournamentControl?.bunkaiAction(STATE.bunkaiRunning ? 'stop' : 'start');
+      } else if (e.code === k.manualBuzzer) {
+        e.preventDefault();
+        playManualHorn();
+      }
       return;
     }
 
-    switch (e.code) {
-      case 'Space':
-        e.preventDefault();
-        STATE.isRunning ? stopTimer() : startTimer();
-        break;
-      case 'KeyB':
-        e.preventDefault();
-        playManualHorn();
-        break;
-      case 'KeyM':
-        e.preventDefault();
-        STATE.medicalActive ? stopMedicalTimer() : startMedicalTimer();
-        break;
-      case 'KeyR':
-        e.preventDefault();
-        resetMatch();
-        break;
-      case 'KeyQ': e.preventDefault(); addPoints('aka', 1); break;
-      case 'KeyW': e.preventDefault(); addPoints('aka', 2); break;
-      case 'KeyE': e.preventDefault(); addPoints('aka', 3); break;
-      case 'KeyI': e.preventDefault(); addPoints('ao', 1); break;
-      case 'KeyO': e.preventDefault(); addPoints('ao', 2); break;
-      case 'KeyP': e.preventDefault(); addPoints('ao', 3); break;
-      case 'KeyZ': e.preventDefault(); undoLast(); break;
-      case 'Escape':
-        closeSettingsModal();
-        if (STATE.medicalActive) stopMedicalTimer();
-        break;
+    if (e.code === 'Escape') {
+      closeSettingsModal();
+      if (STATE.medicalActive) stopMedicalTimer();
+      return;
+    }
+
+    if (e.code === k.toggleTimer) {
+      e.preventDefault();
+      STATE.isRunning ? stopTimer() : startTimer();
+    } else if (e.code === k.manualBuzzer) {
+      e.preventDefault();
+      playManualHorn();
+    } else if (e.code === k.medicalTimer) {
+      e.preventDefault();
+      STATE.medicalActive ? stopMedicalTimer() : startMedicalTimer();
+    } else if (e.code === k.resetMatch) {
+      e.preventDefault();
+      resetMatch();
+    } else if (e.code === k.akaYuko) {
+      e.preventDefault();
+      addPoints('aka', 1);
+    } else if (e.code === k.akaWazaAri) {
+      e.preventDefault();
+      addPoints('aka', 2);
+    } else if (e.code === k.akaIppon) {
+      e.preventDefault();
+      addPoints('aka', 3);
+    } else if (e.code === k.akaUndo) {
+      e.preventDefault();
+      undoAka();
+    } else if (e.code === k.aoYuko) {
+      e.preventDefault();
+      addPoints('ao', 1);
+    } else if (e.code === k.aoWazaAri) {
+      e.preventDefault();
+      addPoints('ao', 2);
+    } else if (e.code === k.aoIppon) {
+      e.preventDefault();
+      addPoints('ao', 3);
+    } else if (e.code === k.aoUndo) {
+      e.preventDefault();
+      undoAo();
     }
   });
 }
+
+// Expose keymap helpers for tests
+window.KeymapManager = {
+  getActive: () => ({ ...activeKeymap }),
+  getDefaults: () => ({ ...DEFAULT_KEYMAP }),
+  getNumpadPreset: () => ({ ...NUMPAD_KEYMAP }),
+  formatKeyCode,
+};
 
 /* ============================================================
    SECTION 18: INIT
    ============================================================ */
 document.addEventListener('DOMContentLoaded', async () => {
-  // Restore logos before the first broadcast overwrites the saved match payload.
+  // Restore logos, preferences, and keymap before first broadcast
   restoreLogos();
   restorePreferences();
+  restoreKeymapLocal();
   initLogoInputs();
   // Rebuild timer display node cleanly
   const mainTimerSpan = document.getElementById('ctrl-timer-main');
@@ -1440,9 +2049,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  // Load custom buzzer if saved
-  // Audio decoding must not delay mode/keyboard event binding.
+  // Load disk-backed assets & custom buzzer asynchronously without blocking UI binding
   loadCustomBuzzerOnStartup();
+  loadNativeAssetsOnStartup();
+  refreshBroadcastInfo();
 
   // Initial renders
   updateScoreDisplay();
@@ -1451,8 +2061,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   renderSenshu();
   updateStatusRibbon();
   updateDurationLabel();
+  updateShortcutHints();
   broadcastState();
-  addAudit(nowHHMMSS(), 'System Initialized (WKF Kumite v2)', 'READY');
+  addAudit(nowHHMMSS(), 'System Initialized (WKF Kumite v3)', 'READY');
 
   // --- TIMER BUTTONS ---
   document.getElementById('btn-timer-start')?.addEventListener('click', startTimer);
@@ -1528,6 +2139,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // --- MATCH CONTROL & FOOTER ---
   document.getElementById('btn-reset-match')?.addEventListener('click', resetMatch);
   document.getElementById('btn-export-result')?.addEventListener('click', exportMatchResult);
+  document.getElementById('btn-export-pdf')?.addEventListener('click', exportMatchPdf);
   document.getElementById('btn-doctor-time')?.addEventListener('click', () => {
     stopTimer();
     STATE.timerMs = Math.min(STATE.timerMs + 60000, 3600000);
@@ -1543,6 +2155,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('btn-emergency-buzzer')?.addEventListener('click', playEmergencyAlarm);
 
   // --- NAVBAR ---
+  document.getElementById('btn-obs-overlay')?.addEventListener('click', openBroadcastOverlay);
   document.getElementById('btn-arena-sync')?.addEventListener('click', forceSync);
   document.getElementById('btn-stream-toggle')?.addEventListener('click', toggleStream);
   document.getElementById('btn-theme-toggle')?.addEventListener('click', toggleTheme);
@@ -1550,10 +2163,57 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('btn-settings')?.addEventListener('click', openSettingsModal);
   document.getElementById('btn-fullscreen')?.addEventListener('click', toggleFullscreen);
 
-  // --- SETTINGS MODAL ---
+  // --- SETTINGS MODAL & TABS ---
   document.getElementById('btn-modal-close')?.addEventListener('click', closeSettingsModal);
   document.getElementById('btn-modal-cancel')?.addEventListener('click', closeSettingsModal);
   document.getElementById('btn-modal-save')?.addEventListener('click', saveSettings);
+  document.querySelectorAll('[data-settings-tab]').forEach(btn => {
+    btn.addEventListener('click', () => setSettingsTab(btn.dataset.settingsTab));
+  });
+
+  // --- OBS BROADCAST SETTINGS ---
+  document.getElementById('btn-obs-open-settings')?.addEventListener('click', openBroadcastOverlay);
+  document.getElementById('btn-copy-obs-url')?.addEventListener('click', async () => {
+    const urlInput = document.getElementById('obs-url-input');
+    const url = urlInput?.value || 'http://localhost:3845/broadcast';
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast(`Copied OBS Browser Source URL: ${url}`);
+    } catch (_) {
+      urlInput?.select();
+      try { document.execCommand('copy'); } catch (__) {}
+      showToast(`OBS URL ready: ${url}`);
+    }
+  });
+  document.querySelectorAll('[data-obs-bg]').forEach(btn => {
+    btn.addEventListener('click', () => updateBroadcastOptions({ bg: btn.dataset.obsBg }));
+  });
+  document.querySelectorAll('[data-obs-pos]').forEach(btn => {
+    btn.addEventListener('click', () => updateBroadcastOptions({ position: btn.dataset.obsPos }));
+  });
+
+  // --- KEYBOARD SHORTCUTS MAPPER CONTROLS ---
+  document.getElementById('btn-keymap-numpad')?.addEventListener('click', () => {
+    if (!draftKeymap) return;
+    draftKeymap = { ...NUMPAD_KEYMAP };
+    cancelKeymapRebind();
+  });
+  document.getElementById('btn-keymap-reset')?.addEventListener('click', () => {
+    if (!draftKeymap) return;
+    draftKeymap = { ...DEFAULT_KEYMAP };
+    cancelKeymapRebind();
+  });
+  document.getElementById('btn-keymap-swap')?.addEventListener('click', () => {
+    if (!pendingConflict || !draftKeymap) return;
+    const { targetAction, conflictAction, code } = pendingConflict;
+    const oldTargetCode = draftKeymap[targetAction];
+    draftKeymap[targetAction] = code;
+    draftKeymap[conflictAction] = oldTargetCode;
+    cancelKeymapRebind();
+  });
+  document.getElementById('btn-keymap-cancel-conflict')?.addEventListener('click', () => {
+    cancelKeymapRebind();
+  });
 
   // --- CSV LOAD ---
   document.getElementById('btn-load-csv')?.addEventListener('click', handleLoadCsvButton);
@@ -1573,6 +2233,28 @@ document.addEventListener('DOMContentLoaded', async () => {
       const buffer = await file.arrayBuffer();
       initAudio();
       const decoded = await audioCtx.decodeAudioData(buffer.slice(0));
+
+      // Native Electron local disk storage (eliminates Base64 localStorage limit)
+      if (nativeAPI?.saveAsset) {
+        const ext = (file.name.split('.').pop() || 'mp3').toLowerCase();
+        const saved = await nativeAPI.saveAsset('customHorn', {
+          buffer: new Uint8Array(buffer),
+          extension: ext,
+          originalName: file.name,
+        });
+        if (!saved?.success) throw new Error(saved?.error || 'Could not write audio to disk.');
+        try {
+          localStorage.removeItem('customBuzzerAudio');
+          localStorage.removeItem('customBuzzerDisabled');
+        } catch (_) {}
+        customAudioBuffer = decoded;
+        sendAudioConfig({ url: saved.url });
+        updateBuzzerUI(`${file.name} (stored on local disk)`);
+        addAudit(nowHHMMSS(), 'Custom horn saved to disk: ' + file.name, 'AUDIO');
+        return;
+      }
+
+      // Legacy / browser fallback
       let binary = '';
       const bytes = new Uint8Array(buffer);
       for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
@@ -1599,13 +2281,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     } finally { e.target.value = ''; }
   });
   document.getElementById('btn-test-buzzer')?.addEventListener('click', playManualHorn);
-  document.getElementById('btn-reset-buzzer')?.addEventListener('click', () => {
+  document.getElementById('btn-reset-buzzer')?.addEventListener('click', async () => {
     customAudioBuffer = null;
+    if (nativeAPI?.removeAsset) {
+      try { await nativeAPI.removeAsset('customHorn'); } catch (_) {}
+    }
     try {
       localStorage.removeItem('customBuzzerAudio');
       localStorage.setItem('customBuzzerDisabled', 'true');
     } catch (_) {}
-    sendAudioConfig(null);
+    sendAudioConfig({ url: null, audio: null });
     updateBuzzerUI('Synthesized horn active');
   });
 
@@ -1791,7 +2476,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     $('reset-team-match').addEventListener('click', resetTeam);
     $('bunkai-duration').addEventListener('change', e => { STATE.bunkaiDurationMs = Number(e.target.value); bunkaiAction('reset'); });
     for (const action of ['start', 'stop', 'reset']) $('bunkai-' + action).addEventListener('click', () => bunkaiAction(action));
-    if (ipc) ipc.on('bunkai-action', (_, action) => bunkaiAction(action));
+    if (nativeAPI?.onBunkaiAction) nativeAPI.onBunkaiAction(action => bunkaiAction(action));
+    else if (ipc) ipc.on('bunkai-action', (_, action) => bunkaiAction(action));
     window.addEventListener('storage', e => {
       if (e.key === 'karateBunkaiAction' && e.newValue) {
         try { bunkaiAction(JSON.parse(e.newValue).action); } catch (error) { console.warn(error); }

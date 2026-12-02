@@ -332,3 +332,16 @@ body.control-platform.light-mode #hantei-banner {
   background: #fef3c7;
   color: #0f172a;
 }
+body.control-platform.light-mode .keymap-conflict {
+  background: #fef3c7 !important;
+  color: #92400e !important;
+  border-color: #d97706 !important;
+}
+body.control-platform.light-mode .toast-item {
+  background: #ffffff !important;
+  color: #0f172a !important;
+  border-color: #059669 !important;
+}
+body.control-platform.light-mode .toast-item.toast-error {
+  border-color: #dc2626 !important;
+}

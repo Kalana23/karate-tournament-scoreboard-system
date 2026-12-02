@@ -83,15 +83,18 @@
 
 (function () {
 
-  // Detect Electron IPC safely
+  // Detect Electron Preload API (contextIsolation) with legacy ipcRenderer fallback
+  const electronAPI = (typeof window !== 'undefined' && window.electronAPI) ? window.electronAPI : null;
   let ipc = null;
-  try {
-    if (typeof window !== 'undefined' && window.require) {
-      const electron = window.require('electron');
-      ipc = electron.ipcRenderer;
+  if (!electronAPI) {
+    try {
+      if (typeof window !== 'undefined' && window.require) {
+        const electron = window.require('electron');
+        ipc = electron.ipcRenderer;
+      }
+    } catch (e) {
+      ipc = null;
     }
-  } catch (e) {
-    ipc = null;
   }
 
   /* ============================================================
@@ -107,6 +110,13 @@
     associationPartner: $('logo-association-partner'),
   };
   const LOGO_DATA_URL = /^data:image\/(?:png|jpeg|svg\+xml);base64,[A-Za-z0-9+/]+={0,2}$/;
+  const LOGO_LOCAL_URL = /^http:\/\/(?:localhost|127\.0\.0\.1):\d+\/assets\/logos\/[A-Za-z0-9._%-]+(?:\?v=\d+)?$/;
+
+  function isAllowedLogoSource(source) {
+    if (typeof source !== 'string' || !source) return false;
+    if (LOGO_LOCAL_URL.test(source)) return true;
+    return source.length <= 280000 && LOGO_DATA_URL.test(source);
+  }
 
   function renderLogos(logos = {}) {
     for (const [key, element] of Object.entries(logoElements)) {
@@ -114,7 +124,7 @@
       const source = logos?.[key];
       // Match state arrives frequently; validate and decode only changed images.
       if (typeof source === 'string' && source && element.getAttribute('src') === source) continue;
-      if (typeof source !== 'string' || source.length > 280000 || !LOGO_DATA_URL.test(source)) {
+      if (!isAllowedLogoSource(source)) {
         element.classList.add('hidden');
         element.removeAttribute('src');
         continue;
@@ -249,14 +259,39 @@
     }
   }
 
+  async function decodeBuzzerFromUrl(url) {
+    const revision = ++audioRevision;
+    if (!url) { customAudioBuffer = null; return; }
+    try {
+      initAudio();
+      const res = await fetch(url, { cache: 'no-store' });
+      if (!res.ok) return;
+      const buf = await res.arrayBuffer();
+      const decoded = await audioCtx.decodeAudioData(buf);
+      if (revision === audioRevision) customAudioBuffer = decoded;
+    } catch (e) {}
+  }
+
   async function loadCustomBuzzer() {
     const revision = audioRevision;
+    // 1. Prefer native disk-backed asset config via Electron preload API
+    if (electronAPI?.loadAssetsConfig) {
+      try {
+        const cfg = await electronAPI.loadAssetsConfig();
+        if (cfg?.customHorn?.url && revision === audioRevision) {
+          await decodeBuzzerFromUrl(cfg.customHorn.url);
+          return;
+        }
+        return;
+      } catch (e) {}
+    }
+
     try {
       if (localStorage.getItem('customBuzzerDisabled') === 'true') return;
       const cached = localStorage.getItem('customBuzzerAudio');
       if (cached) { await decodeBuzzer(cached); return; }
     } catch (_) {}
-    // 1. Try Electron IPC
+    // 2. Legacy Electron IPC fallback
     if (ipc) {
       try {
         const b64 = await ipc.invoke('load-buzzer');
@@ -266,7 +301,7 @@
         }
       } catch (e) {}
     }
-    // 2. Try localStorage
+    // 3. Browser localStorage fallback
     try {
       const b64 = localStorage.getItem('customBuzzerAudio');
       if (b64) await decodeBuzzer(b64);
@@ -288,7 +323,16 @@
 
   let lastBuzzerTs = 0;
   function handleBuzzerEvent(ev) {
-    if (ev?.type === 'audio-config') { decodeBuzzer(ev.audio); return; }
+    if (ev?.type === 'audio-config') {
+      if (typeof ev.url === 'string' && ev.url) {
+        decodeBuzzerFromUrl(ev.url);
+      } else if (ev.audio) {
+        decodeBuzzer(ev.audio);
+      } else {
+        decodeBuzzer(null);
+      }
+      return;
+    }
     if (!ev || ev.ts <= lastBuzzerTs) return;
     lastBuzzerTs = ev.ts;
     if (audioMuted) return;
@@ -503,8 +547,15 @@
       if (stored) renderDisplay(JSON.parse(stored));
     } catch (e) {}
 
-    // 2. Direct Electron IPC Listeners (Instant zero-lag sync)
-    if (ipc) {
+    // 2. Direct Electron IPC Listeners (Preload API or legacy ipcRenderer)
+    if (electronAPI) {
+      electronAPI.onArenaStateUpdate((state) => {
+        renderDisplay(state);
+      });
+      electronAPI.onArenaBuzzerTrigger((buzzerData) => {
+        handleBuzzerEvent(buzzerData);
+      });
+    } else if (ipc) {
       ipc.on('arena-state-update', (event, state) => {
         renderDisplay(state);
       });
